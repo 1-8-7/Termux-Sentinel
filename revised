@@ -397,7 +397,9 @@ def main():
         enable_anomaly=True,
         blocked_domains=["ads.doubleclick.net", "tracker.example.com"],
         enable_active_recon=args.enable_recon,
-
+        
+        authorized_targets=args.authorized_target,
+        scan_ports=[22, 80, 
 
 
         ----------
@@ -428,5 +430,3 @@ python sentinel.py  (note it's the name you save within i.e nano name.py can be 
 
 
         
-        authorized_targets=args.authorized_target,
-        scan_ports=[22, 80, 
