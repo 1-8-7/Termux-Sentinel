@@ -33,11 +33,52 @@ class Severity(Enum):
 
 @dataclass
 class SentinelConfig:
-    # Network Interfaces
-    local_ip: str = '0.0.0.0'  # Bind address for local listeners
-    listen_ports: List[int] = field(default_factory=lambda: [80, 443, 8080, 8443, 22, 3389, 53, 5353])
+    # ... existing fields ...
+
+    # Offensive/Active Parameters — OFF by default, must be opted in
+    enable_active_recon: bool = False
+    authorized_targets: List[str] = field(default_factory=list)  # explicit, non-empty required
+    recon_interval: int = 300
+    scan_ports: List[int] = field(default_factory=lambda: [22, 80, 443, 8080, 3306])
+    scan_concurrency: int = 10
+    scan_timeout: float = 1.5
+
+    def recon_is_authorized(self) -> bool:
+        return self.enable_active_recon and len(self.authorized_targets) > 0
+    # Offensive/Active Parameters — OFF by default, must be opted in
+    enable_active_recon: bool = False
+    authorized_targets: List[str] = field(default_factory=list)  # explicit, non-empty required
+    recon_interval: int = 300
+    scan_ports: List[int] = field(default_factory=lambda: [22, 80, 443, 8080, 3306])
+    scan_concurrency: int = 10
+    scan_timeout: float = 1.5
+
+    def recon_is_authorized(self) -> bool:
+        return self.enable_active_recon and len(self.authorized_targets) > 0
+        async def _active_recon_loop(self):
+    if not self.config.recon_is_authorized():
+        self.logger.info("Active recon disabled (no authorized targets).")
+        return
+
+    for target in self.config.authorized_targets:
+        try:
+            ipaddress.ip_address(target)
+        except ValueError:
+            self.logger.error(f"Recon target {target!r} is not a valid IP; refusing to scan.")
+            return
+
+    while self.is_running:
+        for target in self.config.authorized_targets:
+            self.logger.info(
+                f"Active recon: {target} ports={self.config.scan_ports} "
+                f"(authorized by config)"
+            )
+            await self._async_port_scan(
+                target, self.config.scan_ports, self.config.scan_concurrency
+            )
+        await asyncio.sleep(self.config.recon_interval)
     
-    # Defensive Parameters
+     # Defensive Parameters
     enable_anti_scan: bool = True
     scan_threshold: int = 10  # Unique ports per IP in window
     scan_window: int = 10     # Seconds
@@ -290,6 +331,42 @@ class TermuxSentinel:
 
 # --- CLI Entry Point ---
 
+import argparse
+
+def main():
+    parser = argparse.ArgumentParser(description="Termux Sentinel (local listener + optional authorized recon)")
+    parser.add_argument("--enable-recon", action="store_true",
+                        help="Enable active recon. Requires --authorized-target at least once.")
+    parser.add_argument("--authorized-target", action="append", default=[],
+                        help="IP you own/administer and authorize scanning of. Repeatable.")
+    args = parser.parse_args()
+
+    if args.enable_recon and not args.authorized_target:
+        parser.error("--enable-recon requires at least one --authorized-target you own.")
+
+    config = SentinelConfig(
+        # Bind loopback by default; opt into 0.0.0.0 explicitly if you want LAN exposure
+        local_ip="127.0.0.1",
+        listen_ports=[8080, 8443, 5353],       # unprivileged, user-controlled
+        enable_anti_scan=True,
+        scan_threshold=5,
+        enable_anomaly=True,
+        blocked_domains=["ads.doubleclick.net", "tracker.example.com"],
+        enable_active_recon=args.enable_recon,
+        authorized_targets=args.authorized_target,
+        scan_ports=[22, 80, 443, 8080, 3306],
+        scan_concurrency=10,
+        report_interval=30,
+    )
+
+    sentinel = TermuxSentinel(config)
+    try:
+        asyncio.run(sentinel.start())
+    except KeyboardInterrupt:
+        sentinel.stop()
+        print("\nSentinel terminated.")
+
+
 def main():
     # Termux Specific Configuration
     # Adjust listen_ports to match services running on your device
@@ -314,6 +391,8 @@ def main():
         asyncio.run(sentinel.start())
     except KeyboardInterrupt:
         sentinel.stop()
+
+        
         print("\nSentinel terminated.")
 
 if __name__ == '__main__':
