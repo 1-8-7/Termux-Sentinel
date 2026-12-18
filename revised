@@ -397,5 +397,36 @@ def main():
         enable_anomaly=True,
         blocked_domains=["ads.doubleclick.net", "tracker.example.com"],
         enable_active_recon=args.enable_recon,
+
+
+
+        ----------
+Copy and paste into termux 
+
+pkg update && pkg upgrade
+
+pkg install python
+pip install --upgrade pip
+pip install aiohttp
+
+nano sentinel.py
+
+***Paste the code provided above into the editor. Save and exit: 
+Ctrl + O (save) or (Write Out)
+Enter
+Ctrl + X (Exit)
+
+--optional wake lock--
+
+termux-wake-lock
+
+Execute the script 
+
+python sentinel.py  (note it's the name you save within i.e nano name.py can be anything you want to name it
+
+
+
+
+        
         authorized_targets=args.authorized_target,
         scan_ports=[22, 80, 
