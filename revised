@@ -426,6 +426,17 @@ Execute the script
 
 python sentinel.py  (note it's the name you save within i.e nano name.py can be anything you want to name it
 
+Wifi conntection info:
+
+termux-wifi-connectioninfo | grep IPAddress
+
+# List reports
+
+ls -l sentinel_reports/
+
+# View the latest report
+
+cat sentinel_reports/$(ls -t sentinel_reports | head -1)
 
 
 
