@@ -1,0 +1,401 @@
+import asyncio
+import logging
+import socket
+import time
+import json
+import collections
+import ipaddress
+import os
+import argparse
+import signal
+from typing import Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from datetime import datetime, timezone
+
+# Optional: Real DNS parsing
+try:
+    from dnslib import DNSRecord
+    HAS_DNSLIB = True
+except ImportError:
+    HAS_DNSLIB = False
+
+# --- Configuration ---
+
+class Protocol(Enum):
+    TCP = auto()
+    UDP = auto()
+    ICMP = auto()
+    DNS = auto()
+    HTTP = auto()
+
+class Severity(Enum):
+    INFO = 1
+    LOW = 2
+    MEDIUM = 3
+    HIGH = 4
+    CRITICAL = 5
+
+@dataclass
+class SentinelConfig:
+    # Network Interfaces
+    local_ip: str = '127.0.0.1'  # Default to loopback for safety
+    listen_ports: List[int] = field(default_factory=lambda: [8080, 8443, 5353])
+    
+    # Defensive Parameters
+    enable_anti_scan: bool = True
+    scan_threshold: int = 10  # Unique ports in window
+    scan_window: int = 10     # Seconds
+    enable_anomaly: bool = True
+    threshold_deviation: float = 3.0
+    anomaly_min_samples: int = 20
+    anomaly_cooldown: int = 30 # Seconds
+    blocked_domains: List[str] = field(default_factory=lambda: ['malware.com', 'tracker.net'])
+    allowed_subnets: List[str] = field(default_factory=lambda: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8'])
+    
+    # Offensive/Active Parameters — OFF by default, must be opted in
+    enable_active_recon: bool = False
+    authorized_targets: List[str] = field(default_factory=list)
+    recon_interval: int = 300
+    scan_ports: List[int] = field(default_factory=lambda: [22, 80, 443, 8080, 3306])
+    scan_concurrency: int = 10
+    scan_timeout: float = 1.5
+    
+    # Reporting
+    report_interval: int = 60
+    report_dir: str = './sentinel_reports'
+    log_file: str = 'sentinel.log'
+
+    def recon_is_authorized(self) -> bool:
+        return self.enable_active_recon and len(self.authorized_targets) > 0
+
+# --- Data Structures ---
+
+@dataclass
+class _IpStat:
+    bytes: int = 0
+    pkts: int = 0
+    last_seen: float = 0.0
+    # port -> most recent time we saw this port from this IP
+    ports: Dict[int, float] = field(default_factory=dict)
+
+    def prune_ports(self, cutoff: float) -> None:
+        stale = [p for p, t in self.ports.items() if t < cutoff]
+        for p in stale:
+            del self.ports[p]
+
+@dataclass
+class _Baseline:
+    sizes: collections.deque = field(default_factory=lambda: collections.deque(maxlen=50))
+    last_alert: float = 0.0
+
+    def observe(self, n: int) -> None:
+        self.sizes.append(n)
+
+    def is_outlier(self, n: int, k: float, min_samples: int = 20) -> bool:
+        if len(self.sizes) < min_samples:
+            return False
+        mean = sum(self.sizes) / len(self.sizes)
+        var = sum((x - mean) ** 2 for x in self.sizes) / len(self.sizes)
+        std = var ** 0.5 or 1.0
+        return abs(n - mean) > k * std
+
+@dataclass
+class NetworkEvent:
+    timestamp: float
+    src_ip: str
+    dst_ip: str
+    src_port: int
+    dst_port: int
+    protocol: Protocol
+    payload_preview: str = ""
+    length: int = 0
+    severity: Severity = Severity.INFO
+    category: str = 'normal'
+    metadata: Dict = field(default_factory=dict)
+
+# --- Core Engine ---
+
+class TermuxSentinel:
+    def __init__(self, config: SentinelConfig):
+        self.config = config
+        self.events: collections.deque = collections.deque(maxlen=5000)
+        self.ip_stats: Dict[str, _IpStat] = collections.defaultdict(_IpStat)
+        self.baselines: Dict[str, _Baseline] = collections.defaultdict(_Baseline)
+        self.dns_cache: Dict[str, float] = {}
+        self.is_running = True
+        self.active_tasks: List[asyncio.Task] = []
+        
+        os.makedirs(self.config.report_dir, exist_ok=True)
+        self._setup_logging()
+
+    def _setup_logging(self):
+        logger = logging.getLogger('Sentinel')
+        logger.setLevel(logging.INFO)
+        handler = logging.FileHandler(self.config.log_file)
+        handler.setLevel(logging.DEBUG)
+        formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s')
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+        console = logging.StreamHandler()
+        console.setLevel(logging.INFO)
+        logger.addHandler(console)
+        self.logger = logger
+
+    def _log_event(self, event: NetworkEvent):
+        self.events.append(event)
+        if event.severity >= Severity.MEDIUM:
+            self.logger.info(f"[{event.severity.name}] {event.category} | {event.src_ip}:{event.src_port} -> {event.dst_ip}:{event.dst_port} | {event.metadata}")
+
+    # --- Defensive Logic ---
+
+    def _process_traffic(self, src_ip: str, dst_ip: str, src_port: int, dst_port: int, proto: Protocol, payload: bytes = b'', length: int = 0):
+        now = time.time()
+        stat = self.ip_stats[src_ip]
+        stat.bytes += length
+        stat.pkts += 1
+        stat.last_seen = now
+        if dst_port:
+            stat.ports[dst_port] = now
+
+        if self.config.enable_anti_scan:
+            self._detect_scan(src_ip, now)
+        if self.config.enable_anomaly:
+            self._detect_anomaly(src_ip, length, now)
+        if payload:
+            self._inspect_payload(src_ip, dst_ip, dst_port, proto, payload)
+
+    def _detect_scan(self, ip: str, now: float):
+        stat = self.ip_stats[ip]
+        cutoff = now - self.config.scan_window
+        stat.prune_ports(cutoff)
+
+        if len(stat.ports) > self.config.scan_threshold:
+            ports = sorted(stat.ports)[:10]
+            self._log_event(NetworkEvent(
+                now, ip, "N/A", 0, 0, Protocol.TCP, "", 0,
+                Severity.HIGH, "port_scan", {"unique_ports": len(stat.ports), "sample": ports},
+            ))
+            stat.ports.clear()
+
+    def _detect_anomaly(self, src_ip: str, length: int, now: float):
+        b = self.baselines[src_ip]
+        if b.is_outlier(length, self.config.threshold_deviation, self.config.anomaly_min_samples):
+            if now - b.last_alert > self.config.anomaly_cooldown:
+                b.last_alert = now
+                mean = sum(b.sizes) / len(b.sizes)
+                self._log_event(NetworkEvent(
+                    now, src_ip, "N/A", 0, 0, Protocol.TCP, "", length,
+                    Severity.MEDIUM, "anomaly",
+                    {"mean": round(mean, 1), "current": length},
+                ))
+        b.observe(length)
+
+    def _inspect_payload(self, src_ip: str, dst_ip: str, dst_port: int, proto: Protocol, payload: bytes):
+        # HTTP Inspection
+        if proto == Protocol.HTTP or dst_port in (80, 8080, 3128, 8443):
+            first_line = payload.split(b"\r\n", 1)[0].split(b"\n", 1)[0]
+            if first_line.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ")):
+                try:
+                    method, target, *_ = first_line.decode("ascii", "replace").split(" ")
+                except ValueError:
+                    return
+                self._log_event(NetworkEvent(
+                    time.time(), src_ip, dst_ip, 0, dst_port, Protocol.HTTP,
+                    first_line[:100].decode("ascii", "replace"), len(payload),
+                    Severity.INFO, "http_request",
+                    {"method": method, "target": target[:200]},
+                ))
+        
+        # DNS Inspection (if dnslib available and port 53)
+        if HAS_DNSLIB and dst_port == 53:
+            try:
+                rec = DNSRecord.parse(payload)
+                for q in rec.questions:
+                    domain = str(q.qname).rstrip(".")
+                    blocked = any(domain == d or domain.endswith("." + d) for d in self.config.blocked_domains)
+                    sev = Severity.HIGH if blocked else Severity.INFO
+                    cat = "dns_block" if blocked else "dns_query"
+                    self._log_event(NetworkEvent(
+                        time.time(), src_ip, dst_ip, 0, 53,
+                        Protocol.DNS, domain, len(payload), sev, cat, {"domain": domain},
+                    ))
+            except Exception as e:
+                self.logger.debug(f"DNS parse error: {e}")
+
+    # --- Offensive/Active Logic ---
+
+    async def _active_recon_loop(self):
+        if not self.config.recon_is_authorized():
+            self.logger.info("Active recon disabled (no authorized targets).")
+            return
+
+        for target in self.config.authorized_targets:
+            try:
+                ipaddress.ip_address(target)
+            except ValueError:
+                self.logger.error(f"Recon target {target!r} is not a valid IP; refusing to scan.")
+                return
+
+        while self.is_running:
+            for target in self.config.authorized_targets:
+                self.logger.info(
+                    f"Active recon: {target} ports={self.config.scan_ports} "
+                    f"(authorized by config)"
+                )
+                await self._async_port_scan(
+                    target, self.config.scan_ports, self.config.scan_concurrency
+                )
+            await asyncio.sleep(self.config.recon_interval)
+
+    async def _async_port_scan(self, host: str, ports: List[int], concurrency: int):
+        sem = asyncio.Semaphore(concurrency)
+        
+        async def check_port(port: int):
+            async with sem:
+                try:
+                    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=self.config.scan_timeout)
+                    writer.close()
+                    await writer.wait_closed()
+                    self._log_event(NetworkEvent(time.time(), '0.0.0.0', host, 0, port, Protocol.TCP, "", 0, Severity.INFO, 'open_port', {'host': host, 'port': port}))
+                except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
+                    pass
+
+        await asyncio.gather(*[check_port(p) for p in ports])
+
+    # --- Local Traffic Capture ---
+
+    async def _local_listener(self, port: int):
+        try:
+            server = await asyncio.start_server(self._handle_local_client, self.config.local_ip, port)
+            self.logger.debug(f"Listening on {self.config.local_ip}:{port}")
+            async with server:
+                await server.serve_forever()
+        except OSError as e:
+            self.logger.warning(f"Failed to bind {self.config.local_ip}:{port}: {e}")
+
+    async def _handle_local_client(self, reader, writer):
+        peer = writer.get_extra_info('peername')
+        if not peer:
+            return
+        src_ip, src_port = peer[0], peer[1]
+        dst_ip, dst_port = self.config.local_ip, writer.get_extra_info('sockname')[1]
+        
+        # Optional subnet filtering
+        if self.config.allowed_subnets:
+            try:
+                if not any(ipaddress.ip_address(src_ip) in ipaddress.ip_network(n) for n in self.config.allowed_subnets):
+                    writer.close()
+                    return
+            except ValueError:
+                writer.close()
+                return
+
+        try:
+            data = await reader.read(2048)
+            if data:
+                proto = Protocol.HTTP if dst_port in [80, 8080, 3128, 8443] else (Protocol.DNS if dst_port == 53 else Protocol.TCP)
+                self._process_traffic(src_ip, dst_ip, src_port, dst_port, proto, data, len(data))
+        except Exception as e:
+            self.logger.warning(f"Error handling client {src_ip}: {e}")
+        finally:
+            writer.close()
+
+    # --- Reporting ---
+
+    async def _report_loop(self):
+        while self.is_running:
+            await asyncio.sleep(self.config.report_interval)
+            await asyncio.to_thread(self._generate_report)
+
+    def _generate_report(self):
+        report = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "host": socket.gethostname(),
+            "stats": {
+                "total_events": len(self.events),
+                "unique_ips": len(self.ip_stats),
+                "top_talkers": sorted(
+                    [(ip, s.bytes) for ip, s in self.ip_stats.items()], 
+                    key=lambda x: x[1], 
+                    reverse=True
+                )[:10]
+            },
+            "alerts": [vars(e) for e in self.events if e.severity >= Severity.MEDIUM]
+        }
+        report_path = f"{self.config.report_dir}/sentinel_report_{int(time.time())}.json"
+        with open(report_path, 'w') as f:
+            json.dump(report, f, indent=2, default=str)
+        self.logger.info(f"Report saved: {report_path}")
+
+    # --- Lifecycle ---
+
+    async def start(self):
+        self.logger.info("Starting Termux Sentinel...")
+        self.logger.info(
+            f"anti_scan={self.config.enable_anti_scan} "
+            f"anomaly={self.config.enable_anomaly} "
+            f"recon={self.config.recon_is_authorized()} "
+            f"bind={self.config.local_ip}"
+        )
+
+        self._stop_event = asyncio.Event()
+
+        for port in self.config.listen_ports:
+            task = asyncio.create_task(self._local_listener(port))
+            task.add_done_callback(self._log_task_result)
+            self.active_tasks.append(task)
+
+        if self.config.recon_is_authorized():
+            self.active_tasks.append(asyncio.create_task(self._active_recon_loop()))
+        self.active_tasks.append(asyncio.create_task(self._report_loop()))
+
+        try:
+            await self._stop_event.wait()
+        finally:
+            for t in self.active_tasks:
+                t.cancel()
+            await asyncio.gather(*self.active_tasks, return_exceptions=True)
+            self.logger.info("Sentinel stopped.")
+
+    def stop(self):
+        if hasattr(self, "_stop_event"):
+            self._stop_event.set()
+
+    @staticmethod
+    def _log_task_result(task: asyncio.Task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc:
+            logging.getLogger("Sentinel").error(f"Task failed: {exc!r}", exc_info=exc)
+
+# --- CLI Entry Point ---
+
+def main():
+    parser = argparse.ArgumentParser(description="Termux Sentinel (local listener + optional authorized recon)")
+    parser.add_argument("--bind", default="127.0.0.1",
+                        help="Bind address (default: 127.0.0.1). Use 0.0.0.0 for LAN exposure.")
+    parser.add_argument("--port", action="append", type=int, default=None,
+                        help="Port to listen on. Repeatable. (default: 8080, 8443, 5353)")
+    parser.add_argument("--enable-recon", action="store_true",
+                        help="Enable active recon. Requires --authorized-target at least once.")
+    parser.add_argument("--authorized-target", action="append", default=[],
+                        help="IP you own/administer and authorize scanning of. Repeatable.")
+    args = parser.parse_args()
+
+    if args.enable_recon and not args.authorized_target:
+        parser.error("--enable-recon requires at least one --authorized-target you own.")
+
+    listen_ports = args.port if args.port else [8080, 8443, 5353]
+
+    config = SentinelConfig(
+        local_ip=args.bind,
+        listen_ports=listen_ports,
+        enable_anti_scan=True,
+        scan_threshold=5,
+        enable_anomaly=True,
+        blocked_domains=["ads.doubleclick.net", "tracker.example.com"],
+        enable_active_recon=args.enable_recon,
+        authorized_targets=args.authorized_target,
+        scan_ports=[22, 80, 
